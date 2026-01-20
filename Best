@@ -21,7 +21,7 @@ import numpy as np
 import re
 import matplotlib.pyplot as plt
 from io import BytesIO
-from scipy.signal import butter, filtfilt, find_peaks
+from scipy.signal import butter, filtfilt
 from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image
 from reportlab.lib.styles import getSampleStyleSheet
@@ -33,19 +33,13 @@ FP_FLIGHT_THRESHOLD = 20.0  # N
 FP_MIN_FLIGHT_DUR = 0.2     # Seconds
 
 # Accelerometer Settings
-ACC_ALIGNMENT_HZ = 30.0     # 30Hz Filter for clean peaks
+ACC_ALIGNMENT_HZ = 50.0     # High-Res filter for finding alignment & events
 ACC_GRAPH_HZ = 13.0         # Low-Res filter for visual graph
 ACC_FLIGHT_THRESH = 8.0     # m/s^2
-ACC_L1_PEAK_THRESH = 39.2   # 4g threshold for L1 detection
 
-# SYSTEMATIC CORRECTION (Time Shift)
-# We observed ACC Take-off is consistently ~0.05s LATER than FP Take-off.
-# Shifting it BACKWARDS (-0.05s) aligns the physics.
-TO_CORRECTION_S = -0.05
-
-# REGRESSION (Reset to Raw since we are fixing the source error)
-REGRESSION_SLOPE = 1.0
-REGRESSION_INTERCEPT = 0.0
+# REGRESSION EQUATION (y = 1.341x + 0.016)
+REGRESSION_SLOPE = 1.341
+REGRESSION_INTERCEPT = 0.016
 
 # GRAPH SETTINGS
 GRAPH_WINDOW_LEN = 5.0      # Total seconds to show
@@ -56,10 +50,10 @@ def find_file_pairs():
     files = os.listdir()
     fp_files = sorted([f for f in files if f.lower().startswith('fp') and f.lower().endswith('.txt')])
     csv_files = sorted([f for f in files if f.lower().endswith('.csv')])
-
+    
     pairs = []
     print(f"Scanning directory... Found {len(fp_files)} FP files and {len(csv_files)} CSV files.")
-
+    
     for fp in fp_files:
         match = re.search(r'(\d{2}-\d{2}-\d{2})', fp)
         if match:
@@ -86,117 +80,92 @@ def get_sampling_rate(filepath):
 def analyze_accelerometer_full(filepath):
     """
     Analyzes Acc file and returns Metrics AND Event Timestamps (Raw Time).
-    Method: L1 Peak > 4g + Take-off Correction (-0.05s).
     """
     try:
         df = pd.read_csv(filepath)
         cols = [c for c in df.columns if 'Acceleration' in c]
         if len(cols) < 3: return None
-
+        
         acc = np.sqrt(df[cols[0]]**2 + df[cols[1]]**2 + df[cols[2]]**2)
         time = df['Time (s)'].values
         fs = 1 / np.mean(np.diff(time))
 
+        # Use 50Hz for calculation (Best accuracy)
         b, a = butter(4, ACC_ALIGNMENT_HZ/(0.5*fs), btype='low')
         filt = filtfilt(b, a, acc)
 
-        # 1. Find Flight Zones (Signal < 8.0)
         is_flight = filt < ACC_FLIGHT_THRESH
-
-        diffs = np.diff(is_flight.astype(int))
-        starts = np.where(diffs == 1)[0]
-        ends = np.where(diffs == -1)[0]
-
-        if is_flight[0]: starts = np.insert(starts, 0, 0)
-        if is_flight[-1]: ends = np.append(ends, len(filt)-1)
-
+        idx = np.where(is_flight)[0]
+        if len(idx) < 2: return None
+        
         max_gap = int(0.05 * fs)
-        is_flight_clean = is_flight.copy()
-        for i in range(len(is_flight)-max_gap):
-            if is_flight[i] and not is_flight[i+1]:
-                for k in range(1, max_gap):
-                    if i+k < len(is_flight) and is_flight[i+k]:
-                        is_flight_clean[i:i+k] = True
-                        break
-
-        diffs_clean = np.diff(is_flight_clean.astype(int))
-        starts = np.where(diffs_clean == 1)[0]
-        ends = np.where(diffs_clean == -1)[0]
+        starts, ends = [], []
+        cs, ce = idx[0], idx[0]
+        for i in range(1, len(idx)):
+            if idx[i] - ce <= max_gap: ce = idx[i]
+            else:
+                starts.append(cs); ends.append(ce)
+                cs = idx[i]; ce = idx[i]
+        starts.append(cs); ends.append(ce)
 
         best = None
         max_ft = 0
 
         for s, e in zip(starts, ends):
             ft = (e - s) / fs
-
-            if 0.15 < ft < 1.0:
+            if ft > 0.15:
                 jh = 9.81 * (ft**2) / 8
-
-                # --- FIND LANDING 1 (Peak > 4g) ---
-                search_win = int(1.5 * fs)
-                search_start = max(0, s - search_win)
-                pre_seg = filt[search_start:s]
-
-                peaks, _ = find_peaks(pre_seg, height=ACC_L1_PEAK_THRESH, distance=int(0.05*fs))
-
-                if len(peaks) > 0:
-                    target_peak_idx = peaks[0]
-                    peak_seg = pre_seg[:target_peak_idx]
-                    below_thresh = np.where(peak_seg < ACC_FLIGHT_THRESH)[0]
-                    if len(below_thresh) > 0:
-                        l1_rel = below_thresh[-1] + 1
-                        idx_l1 = search_start + l1_rel
+                
+                # Contact Time Search
+                win = int(1.0 * fs)
+                idx_start = max(0, s - win)
+                seg = filt[idx_start:s]
+                
+                if len(seg) > 0:
+                    # 1. Find Max Peak (Impact)
+                    peak_loc_rel = np.argmax(seg)
+                    
+                    # 2. Refine L1: Find Start of Peak (Threshold Crossing)
+                    # Search backwards from the peak to find where acc < 8.0
+                    pre_peak_seg = seg[:peak_loc_rel]
+                    below_thresh_indices = np.where(pre_peak_seg < ACC_FLIGHT_THRESH)[0]
+                    
+                    if len(below_thresh_indices) > 0:
+                        # L1 is the point immediately AFTER it was last below threshold
+                        l1_loc_rel = below_thresh_indices[-1] + 1
+                        idx_l1 = idx_start + l1_loc_rel
                     else:
-                        idx_l1 = search_start + target_peak_idx
-                else:
-                    # Fallback > 2g
-                    peaks_soft, _ = find_peaks(pre_seg, height=20.0, distance=int(0.05*fs))
-                    if len(peaks_soft) > 0:
-                        target_peak_idx = peaks_soft[0]
-                        peak_seg = pre_seg[:target_peak_idx]
-                        below_thresh = np.where(peak_seg < ACC_FLIGHT_THRESH)[0]
-                        if len(below_thresh) > 0:
-                            l1_rel = below_thresh[-1] + 1
-                            idx_l1 = search_start + l1_rel
-                        else:
-                            idx_l1 = search_start + target_peak_idx
-                    else:
-                        idx_l1 = search_start # Invalid
-
-                if idx_l1 < s:
-                    # Apply TIME SHIFT to Take-off
-                    # Shift TO BACKWARDS (-0.05s)
-                    shift_samples = int(TO_CORRECTION_S * fs) # Negative value
-                    idx_to_corrected = s + shift_samples
-
-                    if idx_to_corrected > idx_l1: # Ensure valid sequence
-                        ct = (idx_to_corrected - idx_l1) / fs
-                        ft = (e - idx_to_corrected) / fs # Flight starts earlier, so FT is longer
-
-                        if 0.1 < ct < 1.5 and ft > 0.15:
-                            jh = 9.81 * (ft**2) / 8
-                            raw_rsi = jh / ct
-
-                            # Regression is Identity (using raw corrected values)
-                            reg_rsi = (raw_rsi * REGRESSION_SLOPE) + REGRESSION_INTERCEPT
-
-                            if ft > max_ft:
-                                max_ft = ft
-
-                                events = {
-                                    'L1': time[idx_l1],
-                                    'TO': time[idx_to_corrected],
-                                    'L2': time[e]
-                                }
-
-                                best = {
-                                    'metrics': {'Raw_RSI': raw_rsi, 'Reg_RSI': reg_rsi, 'CT': ct, 'JH': jh, 'FT': ft},
-                                    'events': events
-                                }
+                        # Fallback: Use peak if no crossing found (rare)
+                        idx_l1 = idx_start + peak_loc_rel
+                    
+                    # Calculate CT using refined L1
+                    ct = (s - idx_l1) / fs
+                    
+                    if 0.1 < ct < 1.0:
+                        raw_rsi = jh / ct
+                        reg_rsi = (raw_rsi * REGRESSION_SLOPE) + REGRESSION_INTERCEPT
+                        
+                        if ft > max_ft:
+                            max_ft = ft
+                            
+                            # Store Events (Raw Time)
+                            events = {
+                                'L1': time[idx_l1],
+                                'TO': time[s],
+                                'L2': time[e]
+                            }
+                            
+                            best = {
+                                'metrics': {'Raw_RSI': raw_rsi, 'Reg_RSI': reg_rsi, 'CT': ct, 'JH': jh, 'FT': ft},
+                                'events': events
+                            }
         return best
     except: return None
 
 def load_data_smart_align(fp_file, acc_file):
+    """
+    Loads FP, Loads Acc, Aligns them, and returns shifted events for BOTH.
+    """
     # 1. Load FP
     fs_fp = get_sampling_rate(fp_file)
     try:
@@ -204,22 +173,29 @@ def load_data_smart_align(fp_file, acc_file):
         df_fp = df_fp.apply(pd.to_numeric, errors='coerce')
         if df_fp.shape[1] > 8: fz = df_fp[2] + df_fp[8]
         else: fz = df_fp[2]
+        
         fz = fz - fz.median()
         if fz.max() < 50: fz *= -1
         t_fp = np.arange(len(fz)) / fs_fp
     except: return None
 
-    # 2. Load Acc
+    # 2. Load Acc (Raw & Graphs)
     try:
         df_acc = pd.read_csv(acc_file)
         cols = [c for c in df_acc.columns if 'Acceleration' in c]
         acc = np.sqrt(df_acc[cols[0]]**2 + df_acc[cols[1]]**2 + df_acc[cols[2]]**2)
+        
         t_acc_raw = df_acc['Time (s)'].values
         fs_acc = 1 / np.mean(np.diff(t_acc_raw))
+        
+        # Filter A: High Res for Alignment (50Hz)
         b50, a50 = butter(4, ACC_ALIGNMENT_HZ/(0.5*fs_acc), btype='low')
         acc_align = filtfilt(b50, a50, acc)
+        
+        # Filter B: Low Res for Plotting (13Hz)
         b13, a13 = butter(4, ACC_GRAPH_HZ/(0.5*fs_acc), btype='low')
         acc_graph = filtfilt(b13, a13, acc)
+        
     except: return None
 
     # 3. Detect FP Events
@@ -227,6 +203,7 @@ def load_data_smart_align(fp_file, acc_file):
     diffs = np.diff(is_flight.astype(int))
     starts = np.where(diffs == 1)[0]
     ends = np.where(diffs == -1)[0]
+    
     if is_flight.iloc[0]: starts = np.insert(starts, 0, 0)
     if is_flight.iloc[-1]: ends = np.append(ends, len(fz)-1)
     n = min(len(starts), len(ends))
@@ -244,69 +221,89 @@ def load_data_smart_align(fp_file, acc_file):
                 if peak > max_pre_peak:
                     max_pre_peak = peak
                     best_jump_fp = (s, e)
-
+    
     if not best_jump_fp: return None
+
     idx_takeoff, idx_land_2 = best_jump_fp
+    
+    # FP Land 1
     pre_jump_fz = fz[:idx_takeoff]
     below_thresh_rev = np.where(pre_jump_fz[::-1] < FP_FLIGHT_THRESHOLD)[0]
     idx_land_1 = idx_takeoff - below_thresh_rev[0] if len(below_thresh_rev) > 0 else 0
+
+    # Calculate FP Metrics
     ct = (idx_takeoff - idx_land_1) / fs_fp
     ft = (idx_land_2 - idx_takeoff) / fs_fp
     jh = 9.81 * (ft**2) / 8
     rsi = jh / ct if ct > 0 else 0
     metrics_fp = {'RSI': rsi, 'CT': ct, 'FT': ft, 'JH': jh}
 
-    # 4. Get ACC Events
+    # 4. Get ACC Events (Calculated independently)
     acc_data_full = analyze_accelerometer_full(acc_file)
     if not acc_data_full: return None
+    
     events_acc_raw = acc_data_full['events']
     metrics_acc = acc_data_full['metrics']
 
-    # 5. Synchronization (Align L1)
+    # 5. Synchronization (Align Peaks)
+    # Target: Place L1 at 1.0s to ensure visibility
+    shift_target = LANDING_1_TARGET_T
     t_l1_fp = t_fp[idx_land_1]
-    time_shift_fp = t_l1_fp - LANDING_1_TARGET_T
-
-    t_acc_l1 = events_acc_raw['L1']
-    time_shift_acc = t_acc_l1 - LANDING_1_TARGET_T
-
+    time_shift_fp = t_l1_fp - shift_target
+    
+    # Find FP Contact Peak
+    contact_fz = fz[idx_land_1:idx_takeoff]
+    local_peak_idx = np.argmax(contact_fz) + idx_land_1 if len(contact_fz) > 0 else idx_land_1
+    t_fp_peak = t_fp[local_peak_idx]
+    
+    # Find ACC Contact Peak (Using 50Hz)
+    idx_acc_peak = np.argmax(acc_align) 
+    t_acc_peak = t_acc_raw[idx_acc_peak]
+    
+    time_shift_acc = t_acc_peak - (t_fp_peak - time_shift_fp)
+    
     # 6. Shift Arrays & Events
     t_fp_final = t_fp - time_shift_fp
     t_acc_final = t_acc_raw - time_shift_acc
-
+    
+    # Shift FP Events
     events_fp_shifted = {
         'L1': t_fp[idx_land_1] - time_shift_fp,
         'TO': t_fp[idx_takeoff] - time_shift_fp,
         'L2': t_fp[idx_land_2] - time_shift_fp
     }
-
+    
+    # Shift ACC Events
     events_acc_shifted = {
         'L1': events_acc_raw['L1'] - time_shift_acc,
         'TO': events_acc_raw['TO'] - time_shift_acc,
         'L2': events_acc_raw['L2'] - time_shift_acc
     }
-
+    
     return t_fp_final, fz, t_acc_final, acc_graph, events_fp_shifted, events_acc_shifted, metrics_fp, metrics_acc
 
 # --- 6. PLOTTING FUNCTION ---
 def create_graph_buffer(t_fp, fz, t_acc, acc, events_fp, events_acc, title):
     plt.figure(figsize=(8, 6))
-
+    
     # Subplot 1: Force Plate
     ax1 = plt.subplot(2, 1, 1)
     ax1.plot(t_fp, fz, color='navy', linewidth=1.5)
     ax1.set_ylabel('Vert force (N)', fontweight='bold')
     ax1.set_title(f'Force Plate - {title}')
     ax1.grid(True, linestyle='--', alpha=0.3)
-    ax1.set_xlim(0, GRAPH_WINDOW_LEN)
-
+    ax1.set_xlim(0, GRAPH_WINDOW_LEN) 
+    
+    # Draw FP Events
     ax1.axvline(events_fp['L1'], color='black', linestyle='-', linewidth=1.5, alpha=0.8)
     ax1.axvline(events_fp['TO'], color='black', linestyle='-', linewidth=1.5, alpha=0.8)
     ax1.axvline(events_fp['L2'], color='black', linestyle='-', linewidth=1.5, alpha=0.8)
-
+    
+    # Labels
     y_pos = ax1.get_ylim()[1] * 0.8
-    ax1.text(events_fp['L1'], y_pos, ' L1', color='black', rotation=90, verticalalignment='top')
-    ax1.text(events_fp['TO'], y_pos, ' TO', color='black', rotation=90, verticalalignment='top')
-    ax1.text(events_fp['L2'], y_pos, ' L2', color='black', rotation=90, verticalalignment='top')
+    ax1.text(events_fp['L1'], y_pos, ' Land-1 (FP)', color='black', rotation=90, verticalalignment='top')
+    ax1.text(events_fp['TO'], y_pos, ' Take-off (FP)', color='black', rotation=90, verticalalignment='top')
+    ax1.text(events_fp['L2'], y_pos, ' Land-2 (FP)', color='black', rotation=90, verticalalignment='top')
 
     # Subplot 2: Accelerometer
     ax2 = plt.subplot(2, 1, 2, sharex=ax1)
@@ -315,15 +312,17 @@ def create_graph_buffer(t_fp, fz, t_acc, acc, events_fp, events_acc, title):
     ax2.set_title(f'Accelerometer ({ACC_GRAPH_HZ}Hz Filter)')
     ax2.set_xlabel('Time (s)')
     ax2.grid(True, linestyle='--', alpha=0.3)
-
+    
+    # Draw ACC Events (Different Color/Style)
     ax2.axvline(events_acc['L1'], color='red', linestyle='--', linewidth=1.5, alpha=0.9)
     ax2.axvline(events_acc['TO'], color='green', linestyle='--', linewidth=1.5, alpha=0.9)
     ax2.axvline(events_acc['L2'], color='blue', linestyle='--', linewidth=1.5, alpha=0.9)
-
+    
+    # Labels
     y_pos2 = ax2.get_ylim()[1] * 0.8
-    ax2.text(events_acc['L1'], y_pos2, ' L1', color='red', rotation=90, verticalalignment='top')
-    ax2.text(events_acc['TO'], y_pos2, ' TO', color='green', rotation=90, verticalalignment='top')
-    ax2.text(events_acc['L2'], y_pos2, ' L2', color='blue', rotation=90, verticalalignment='top')
+    ax2.text(events_acc['L1'], y_pos2, ' Land-1 (Acc)', color='red', rotation=90, verticalalignment='top')
+    ax2.text(events_acc['TO'], y_pos2, ' Take-off (Acc)', color='green', rotation=90, verticalalignment='top')
+    ax2.text(events_acc['L2'], y_pos2, ' Land-2 (Acc)', color='blue', rotation=90, verticalalignment='top')
 
     plt.tight_layout()
     buf = BytesIO()
@@ -335,65 +334,70 @@ def create_graph_buffer(t_fp, fz, t_acc, acc, events_fp, events_acc, title):
 # --- 7. REPORT GENERATION ---
 def generate_final_report():
     pairs = find_file_pairs()
-
-    doc = SimpleDocTemplate("Final_RSI_Visual_Report_TimeShift.pdf", pagesize=letter)
+    
+    doc = SimpleDocTemplate("Final_RSI_Visual_Report_StartOfPeak.pdf", pagesize=letter)
     elements = []
     styles = getSampleStyleSheet()
-
+    
     elements.append(Paragraph(f"RSI Analysis Visual Report ({ACC_GRAPH_HZ}Hz)", styles['Title']))
-    elements.append(Paragraph(f"Method: L1 > 4g + Take-off Shift (-0.05s)", styles['Normal']))
-    elements.append(Paragraph(f"Regression: RAW (Correction via Time Shift)", styles['Normal']))
+    elements.append(Paragraph(f"Regression Used: RSI = (Raw * {REGRESSION_SLOPE}) + {REGRESSION_INTERCEPT}", styles['Normal']))
+    elements.append(Paragraph(f"Graph: Events centered at {LANDING_1_TARGET_T}s (Total 5s window)", styles['Normal']))
     elements.append(Spacer(1, 24))
-
+    
     for fp_file, acc_file in pairs:
+        # Load Data & Independent Events
         result = load_data_smart_align(fp_file, acc_file)
+        
         elements.append(Paragraph(f"Sample: {fp_file}", styles['Heading2']))
-
+        
         if result:
             t_fp, fz, t_acc, acc, ev_fp, ev_acc, m_fp, m_acc = result
-
+            
             # --- CREATE TABLE ---
-            rsi_diff = m_acc['Raw_RSI'] - m_fp['RSI']
+            rsi_diff = m_acc['Reg_RSI'] - m_fp['RSI']
             rsi_pct = (rsi_diff / m_fp['RSI']) * 100
-
+            
             ft_diff = m_acc['FT'] - m_fp['FT']
             ft_pct = (ft_diff / m_fp['FT']) * 100
-
+            
             ct_diff = m_acc['CT'] - m_fp['CT']
             ct_pct = (ct_diff / m_fp['CT']) * 100
 
             table_data = [
-                ["Metric", "Force Plate", "Acc (Raw)", "Diff", "% Diff"],
-                ["Flight Time (s)", f"{m_fp['FT']:.3f}", f"{m_acc['FT']:.3f}", f"{ft_diff:+.3f}", f"{ft_pct:+.1f}%"],
-                ["Contact Time (s)", f"{m_fp['CT']:.3f}", f"{m_acc['CT']:.3f}", f"{ct_diff:+.3f}", f"{ct_pct:+.1f}%"],
-                ["RSI (m/s)", f"{m_fp['RSI']:.3f}", f"{m_acc['Raw_RSI']:.3f}", f"{rsi_diff:+.3f}", f"{rsi_pct:+.1f}%"]
+                ["Metric", "Force Plate", "Acc (Raw)", "Acc (Reg)", "Diff", "% Diff"],
+                ["Flight Time (s)", f"{m_fp['FT']:.3f}", f"{m_acc['FT']:.3f}", f"{m_acc['FT']:.3f}", f"{ft_diff:+.3f}", f"{ft_pct:+.1f}%"],
+                ["Contact Time (s)", f"{m_fp['CT']:.3f}", f"{m_acc['CT']:.3f}", f"{m_acc['CT']:.3f}", f"{ct_diff:+.3f}", f"{ct_pct:+.1f}%"],
+                ["RSI (m/s)", f"{m_fp['RSI']:.3f}", f"{m_acc['Raw_RSI']:.3f}", f"{m_acc['Reg_RSI']:.3f}", f"{rsi_diff:+.3f}", f"{rsi_pct:+.1f}%"]
             ]
-
-            t = Table(table_data, colWidths=[90, 80, 80, 80, 80])
+            
+            t = Table(table_data, colWidths=[90, 80, 80, 80, 80, 80])
             t.setStyle(TableStyle([
                 ('BACKGROUND', (0,0), (-1,0), colors.grey),
                 ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
                 ('ALIGN', (0,0), (-1,-1), 'CENTER'),
                 ('GRID', (0,0), (-1,-1), 1, colors.black),
                 ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+                ('BACKGROUND', (3, 0), (3, -1), colors.lightyellow),
+                ('FONTNAME', (3, 0), (3, -1), 'Helvetica-Bold'),
             ]))
             elements.append(t)
             elements.append(Spacer(1, 12))
-
+            
+            # --- CREATE GRAPH ---
             try:
                 img_buf = create_graph_buffer(t_fp, fz, t_acc, acc, ev_fp, ev_acc, fp_file)
                 img = Image(img_buf, width=450, height=337)
                 elements.append(img)
             except Exception as e:
                 print(f"Graph error for {fp_file}: {e}")
-
+                
         else:
             elements.append(Paragraph("Error: Data extraction failed.", styles['Normal']))
-
+            
         elements.append(Spacer(1, 24))
-
+    
     doc.build(elements)
-    print(f"\nGenerated: Final_RSI_Visual_Report_TimeShift.pdf")
+    print(f"\nGenerated: Final_RSI_Visual_Report_StartOfPeak.pdf")
 
 if __name__ == "__main__":
     generate_final_report()
