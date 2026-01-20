@@ -122,10 +122,24 @@ def analyze_accelerometer_full(filepath):
                 seg = filt[idx_start:s]
                 
                 if len(seg) > 0:
+                    # 1. Find Max Peak (Impact)
                     peak_loc_rel = np.argmax(seg)
-                    peak_loc_abs = idx_start + peak_loc_rel
                     
-                    ct = (s - peak_loc_abs) / fs
+                    # 2. Refine L1: Find Start of Peak (Threshold Crossing)
+                    # Search backwards from the peak to find where acc < 8.0
+                    pre_peak_seg = seg[:peak_loc_rel]
+                    below_thresh_indices = np.where(pre_peak_seg < ACC_FLIGHT_THRESH)[0]
+                    
+                    if len(below_thresh_indices) > 0:
+                        # L1 is the point immediately AFTER it was last below threshold
+                        l1_loc_rel = below_thresh_indices[-1] + 1
+                        idx_l1 = idx_start + l1_loc_rel
+                    else:
+                        # Fallback: Use peak if no crossing found (rare)
+                        idx_l1 = idx_start + peak_loc_rel
+                    
+                    # Calculate CT using refined L1
+                    ct = (s - idx_l1) / fs
                     
                     if 0.1 < ct < 1.0:
                         raw_rsi = jh / ct
@@ -136,7 +150,7 @@ def analyze_accelerometer_full(filepath):
                             
                             # Store Events (Raw Time)
                             events = {
-                                'L1': time[peak_loc_abs],
+                                'L1': time[idx_l1],
                                 'TO': time[s],
                                 'L2': time[e]
                             }
@@ -321,7 +335,7 @@ def create_graph_buffer(t_fp, fz, t_acc, acc, events_fp, events_acc, title):
 def generate_final_report():
     pairs = find_file_pairs()
     
-    doc = SimpleDocTemplate("Final_RSI_Visual_Report_FixedWindow.pdf", pagesize=letter)
+    doc = SimpleDocTemplate("Final_RSI_Visual_Report_StartOfPeak.pdf", pagesize=letter)
     elements = []
     styles = getSampleStyleSheet()
     
@@ -383,7 +397,7 @@ def generate_final_report():
         elements.append(Spacer(1, 24))
     
     doc.build(elements)
-    print(f"\nGenerated: Final_RSI_Visual_Report_FixedWindow.pdf")
+    print(f"\nGenerated: Final_RSI_Visual_Report_StartOfPeak.pdf")
 
 if __name__ == "__main__":
     generate_final_report()
